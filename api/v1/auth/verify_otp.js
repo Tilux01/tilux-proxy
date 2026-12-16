@@ -1,4 +1,4 @@
-import { verifyOtpFromFirebase } from '../mailer.js';
+import { verifyOtpCode } from '../mailer.js';
 
 export default async function handler(req, res) {
     if (req.method === 'OPTIONS') {
@@ -23,7 +23,7 @@ export default async function handler(req, res) {
             return res.status(400).json({ valid: false, message: 'Email and verification code are required.' });
         }
 
-        const result = await verifyOtpFromFirebase(email, code);
+        const result = verifyOtpCode(email, code);
         return res.status(200).json(result);
     } catch (err) {
         console.error('[verify_otp error]', err);

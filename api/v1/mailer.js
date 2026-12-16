@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import nodemailer from 'nodemailer';
 import { buildOtpEmail, buildPaymentEmail } from './email-templates.js';
 
@@ -33,64 +34,39 @@ export function getTransporter() {
     });
 }
 
-export async function saveOtpToFirebase(email, otp, purpose = 'verification') {
-    try {
-        const emailKey = sanitizeEmailKey(email);
-        const now = Math.floor(Date.now() / 1000);
-        const record = {
-            code: String(otp),
-            email: email,
-            purpose: purpose,
-            created_at: now,
-            expires_at: now + 600 // 10 minutes
-        };
+const OTP_WINDOW_SECONDS = 600;
+const OTP_SECRET = process.env.TILUX_OTP_SECRET || 'tilux-otp-hmac-v1-7c1f5b9e3a6d42c8';
 
-        const fbSecret = process.env.FIREBASE_DB_SECRET || '';
-        const authParam = fbSecret ? `?auth=${fbSecret}` : '';
-        const url = `https://tiluxasm-default-rtdb.firebaseio.com/hosts/otp_${emailKey}/settings.json${authParam}`;
-
-        const res = await fetch(url, {
-            method: 'PUT',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(record)
-        });
-        return res.ok;
-    } catch (err) {
-        console.warn('[Proxy Mailer] Firebase OTP save notice:', err.message);
-        return false;
-    }
+function computeOtp(email, windowIndex) {
+    const cleanEmail = (email || '').toLowerCase().trim();
+    const digest = crypto.createHmac('sha256', OTP_SECRET)
+        .update(`${cleanEmail}:${windowIndex}`)
+        .digest();
+    const code = digest.readUInt32BE(0) % 1000000;
+    return String(code).padStart(6, '0');
 }
 
-export async function verifyOtpFromFirebase(email, enteredCode) {
-    try {
-        const emailKey = sanitizeEmailKey(email);
-        const fbSecret = process.env.FIREBASE_DB_SECRET || '';
-        const authParam = fbSecret ? `?auth=${fbSecret}` : '';
-        const url = `https://tiluxasm-default-rtdb.firebaseio.com/hosts/otp_${emailKey}/settings.json${authParam}`;
+function currentOtpWindow() {
+    return Math.floor(Date.now() / 1000 / OTP_WINDOW_SECONDS);
+}
 
-        const res = await fetch(url, { method: 'GET' });
-        if (!res.ok) {
-            return { valid: false, message: 'Could not access verification server.' };
-        }
-        const record = await res.json();
-        if (!record || !record.code) {
-            return { valid: false, message: 'No OTP found or code expired. Please request a new one.' };
-        }
+export function generateOtpForEmail(email) {
+    return computeOtp(email, currentOtpWindow());
+}
 
-        const now = Math.floor(Date.now() / 1000);
-        if (record.expires_at && now > record.expires_at) {
-            return { valid: false, message: 'OTP has expired. Please request a new code.' };
-        }
-
-        if (String(record.code).trim() === String(enteredCode).trim()) {
-            try { await fetch(url, { method: 'DELETE' }); } catch (_) {}
-            return { valid: true };
-        }
-
-        return { valid: false, message: 'Incorrect verification code. Please check and try again.' };
-    } catch (err) {
-        return { valid: false, message: 'Network error checking OTP: ' + err.message };
+export function verifyOtpCode(email, enteredCode) {
+    const code = String(enteredCode || '').trim();
+    const cleanEmail = (email || '').toLowerCase().trim();
+    if (!cleanEmail || !code) {
+        return { valid: false, message: 'Email and verification code are required.' };
     }
+    const now = currentOtpWindow();
+    const current = computeOtp(cleanEmail, now);
+    const previous = computeOtp(cleanEmail, now - 1);
+    if (code === current || code === previous) {
+        return { valid: true };
+    }
+    return { valid: false, message: 'Incorrect verification code. Please check and try again.' };
 }
 
 export async function sendOtpEmail({ to, purpose = 'login', code = null }) {
@@ -98,8 +74,7 @@ export async function sendOtpEmail({ to, purpose = 'login', code = null }) {
         throw new Error('Valid recipient email address is required.');
     }
 
-    const otp = code ? String(code) : Math.floor(100000 + Math.random() * 900000).toString();
-    await saveOtpToFirebase(to, otp, purpose);
+    const otp = code ? String(code) : generateOtpForEmail(to);
 
     const transporter = getTransporter();
     const sender = process.env.EMAIL_USER || process.env.SMTP_USER || DEFAULT_EMAIL_USER;
