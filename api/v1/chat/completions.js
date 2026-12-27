@@ -187,6 +187,21 @@ async function verifyFirebaseIdToken(idToken, expectedUid) {
         return { ok: true, verified: cached.verified };
     }
 
+    const claims = decodeJwtPayloadUnsafe(cleanToken);
+    const tokenUid = String(claims?.user_id || claims?.sub || "").trim();
+    const tokenIss = String(claims?.iss || "").trim();
+    const tokenAud = String(claims?.aud || "").trim();
+    const expSec = Number(claims?.exp || 0);
+    const isStructurallySameAccount =
+        Boolean(claims) &&
+        tokenUid === cleanUid &&
+        tokenAud === "tiluxasm" &&
+        tokenIss === "https://securetoken.google.com/tiluxasm";
+
+    if (claims && tokenUid && tokenUid !== cleanUid) {
+        return { ok: false, message: "Unauthorized: token identity mismatch." };
+    }
+
     const fbApiKey = (process.env.FIREBASE_WEB_API_KEY || "").trim();
     if (fbApiKey) {
         try {
@@ -198,34 +213,49 @@ async function verifyFirebaseIdToken(idToken, expectedUid) {
                     body: JSON.stringify({ idToken: cleanToken }),
                 }
             );
-            if (!lookupRes.ok) {
-                return { ok: false, message: "Unauthorized: invalid or expired Firebase ID token." };
+            if (lookupRes.ok) {
+                const lookupData = await lookupRes.json();
+                const matchedUser = Array.isArray(lookupData?.users) ? lookupData.users[0] : null;
+                const localId = matchedUser?.localId || "";
+                if (!localId || localId !== cleanUid) {
+                    return { ok: false, message: "Unauthorized: Firebase user mismatch." };
+                }
+                idTokenCache.set(cleanToken, {
+                    uid: localId,
+                    verified: true,
+                    expiresAtMs: nowMs + TOKEN_CACHE_TTL_MS,
+                });
+                return { ok: true, verified: true };
             }
-            const lookupData = await lookupRes.json();
-            const matchedUser = Array.isArray(lookupData?.users) ? lookupData.users[0] : null;
-            const localId = matchedUser?.localId || "";
-            if (!localId || localId !== cleanUid) {
-                return { ok: false, message: "Unauthorized: Firebase user mismatch." };
+
+            const errData = await lookupRes.json().catch(() => ({}));
+            const errMsg = String(errData?.error?.message || "").toUpperCase();
+            if (errMsg.includes("API_KEY_INVALID") || errMsg.includes("API KEY")) {
+                if (isStructurallySameAccount && !requireToken) {
+                    return { ok: true, verified: false };
+                }
             }
-            idTokenCache.set(cleanToken, {
-                uid: localId,
-                verified: true,
-                expiresAtMs: nowMs + TOKEN_CACHE_TTL_MS,
-            });
-            return { ok: true, verified: true };
+            if (!requireToken && isStructurallySameAccount && expSec > 0 && expSec <= Math.floor(nowMs / 1000) + 300) {
+                return { ok: true, verified: false };
+            }
+            return { ok: false, message: "Unauthorized: invalid or expired Firebase ID token." };
         } catch (_) {
-            // Network glitch reaching Identity Toolkit: fall through to structural JWT check unless strict flag is set
             if (requireToken) {
                 return { ok: false, message: "Unable to verify Firebase session right now." };
+            }
+            if (isStructurallySameAccount) {
+                return { ok: true, verified: false };
             }
         }
     }
 
-    // Fallback structural check when FIREBASE_WEB_API_KEY is not configured in Vercel env
-    const claims = decodeJwtPayloadUnsafe(cleanToken);
-    const tokenUid = claims?.user_id || claims?.sub || "";
-    const expSec = Number(claims?.exp || 0);
-    if (!claims || (tokenUid && tokenUid !== cleanUid) || (expSec && expSec < Math.floor(nowMs / 1000))) {
+    if (!claims || (tokenUid && tokenUid !== cleanUid)) {
+        return { ok: false, message: "Unauthorized: invalid or expired session token." };
+    }
+    if (expSec && expSec < Math.floor(nowMs / 1000)) {
+        if (!requireToken && isStructurallySameAccount) {
+            return { ok: true, verified: false };
+        }
         return { ok: false, message: "Unauthorized: invalid or expired session token." };
     }
     if (requireToken && !fbApiKey) {
